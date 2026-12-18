@@ -82,7 +82,11 @@ export async function ingest(kv, payload, now = Date.now(), { enrich } = {}) {
     if (state.items.some((i) => i.id === id)) return { stored: false, duplicate: true, id };
     const item = { id, ...n };
     if (enrich) {
-        try { Object.assign(item, await enrich(item)); } catch { /* store it without the extras */ }
+        try { Object.assign(item, await enrich(item)); } catch (err) {
+            // Store it without the extras, but record why so it isn't silently unmapped.
+            item.enrich_error = `${err?.message || err}`.slice(0, 200);
+            console.error(`Relay: could not add location/details to notification ${id} (${item.enrich_error}); stored without them.`);
+        }
     }
     state.items.unshift(item);
     state.items = state.items.slice(0, MAX_ITEMS);

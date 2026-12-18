@@ -135,27 +135,33 @@ export function parseObservation(obs, station) {
 export function fetchWeather(lat, lon, now = Date.now()) {
     return caches.obs.getOrFetch(pt(lat, lon), async () => {
         const meta = await pointMeta(lat, lon);
+        const skipped = []; // nearer stations that failed, each with the reason
         for (const station of meta.stations) {
             let obs;
             try {
                 obs = (await getJson(`${API}/stations/${station.id}/observations/latest`, { headers: GEOJSON })).properties;
-            } catch {
+            } catch (err) {
+                skipped.push(`${station.id}: ${err?.message || err}`);
                 continue;
             }
             const ts = Date.parse(obs.timestamp || '');
-            if (!Number.isFinite(ts) || now - ts > 3 * 3600_000) continue;
+            if (!Number.isFinite(ts) || now - ts > 3 * 3600_000) { skipped.push(`${station.id}: last reading is older than 3 hours`); continue; }
             const w = parseObservation(obs, station);
-            if (w.wind_kmh == null && w.wind_from_deg == null) continue;
+            if (w.wind_kmh == null && w.wind_from_deg == null) { skipped.push(`${station.id}: reported no wind`); continue; }
             w.place = meta.place;
             w.distance_km = round1(distanceKm(lat, lon, station.lat, station.lon));
+            w.fallback_note = skipped.length
+                ? `Fallback weather station: the nearer station${skipped.length > 1 ? 's' : ''} failed (${skipped.join('; ')}), so wind is from ${station.id}${station.name ? ` (${station.name})` : ''} instead.`
+                : null;
+            if (w.fallback_note) console.error(w.fallback_note);
             return w;
         }
-        return forecastFallback(meta);
+        return forecastFallback(meta, skipped);
     });
 }
 
 /** If no station has a fresh reading, use the current hour of the forecast. */
-async function forecastFallback(meta) {
+async function forecastFallback(meta, skipped = []) {
     const period = (await getJson(meta.forecastHourly, { headers: GEOJSON })).properties.periods[0];
     const mph = parseInt(String(period.windSpeed || ''), 10);
     const direction = period.windDirection || null;
@@ -173,5 +179,6 @@ async function forecastFallback(meta) {
         temp_f: period.temperature ?? null,
         humidity: period.relativeHumidity?.value ?? null,
         place: meta.place,
+        fallback_note: `Fallback: no station had a usable reading (${skipped.join('; ') || 'NWS listed no stations for this point'}), so wind is the current-hour NWS forecast, not a measurement.`,
     };
 }

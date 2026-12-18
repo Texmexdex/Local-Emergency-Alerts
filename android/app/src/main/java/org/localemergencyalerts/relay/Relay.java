@@ -1,6 +1,7 @@
 package org.localemergencyalerts.relay;
 
 import android.content.Context;
+import android.util.Log;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -24,6 +25,9 @@ import java.util.concurrent.Executors;
 final class Relay {
     static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor();
     private static final int MAX_PENDING = 50;
+    private static final String TAG = "AlertRelay";
+    /** The actual error behind the last "no connection" result, shown in the status. */
+    private static volatile String lastNetworkError = null;
 
     private Relay() {}
 
@@ -47,6 +51,8 @@ final class Relay {
             }
             return conn.getResponseCode();
         } catch (IOException e) {
+            lastNetworkError = e.toString();
+            Log.e(TAG, "Sending to " + Prefs.workerUrl(ctx) + " failed", e);
             return -1;
         } finally {
             if (conn != null) conn.disconnect();
@@ -61,7 +67,7 @@ final class Relay {
         if (ok(code)) return "delivered";
         switch (code) {
             case -2: return "no password set";
-            case -1: return "no connection (will retry)";
+            case -1: return "no connection" + (lastNetworkError != null ? ": " + lastNetworkError : "") + " (will retry)";
             case 401: return "wrong password (401)";
             case 503: return "relay not set up on the Worker yet (503)";
             default: return "error " + code + " (will retry)";
@@ -127,6 +133,8 @@ final class Relay {
         try {
             return new JSONArray(Prefs.get(ctx).getString(Prefs.PENDING, "[]"));
         } catch (JSONException e) {
+            Log.e(TAG, "Queued notifications could not be read and were dropped", e);
+            Prefs.put(ctx, Prefs.LAST_RESULT, now() + " · queued notifications were unreadable and dropped: " + e.getMessage());
             return new JSONArray();
         }
     }

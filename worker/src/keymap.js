@@ -80,8 +80,9 @@ export async function lookup(rawCodes) {
                 cache.set(code, result);
                 out.set(code, result);
             }
-        } catch {
-            // leave unresolved; next refresh retries
+        } catch (err) {
+            // leave unresolved (not cached); next refresh retries
+            console.error(`Key Map service failed for ${batch.length} codes (${err?.message || err}); those fire calls stay unmapped until a later refresh succeeds. Service: ${SERVICE_URL}`);
         }
     }
     return out;

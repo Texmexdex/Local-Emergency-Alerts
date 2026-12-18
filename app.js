@@ -42,12 +42,48 @@ const SOURCE_LINKS = {
 };
 const DOWNWIND_HALF_ANGLE = 30, DOWNWIND_MAX_KM = 25, CALM_KMH = 5, CALM_RADIUS_KM = 5;
 
-// ---------- storage (best effort; the page works without it) ----------
-function load(key, fallback) {
-    try { const v = localStorage.getItem(key); return v ? JSON.parse(v) : fallback; } catch { return fallback; }
+// ---------- visible problem notices (nothing fails silently) ----------
+// Every failure or fallback is shown in the status card and logged with its error.
+const appWarnings = new Map();
+const errText = (e) => (e && e.name === 'AbortError' ? 'timed out' : (e && e.message) || String(e));
+function appWarn(key, text, err) {
+    console.error(`[Local Emergency Alerts] ${text}`, err ?? '');
+    appWarnings.set(key, text);
+    renderAppWarnings();
 }
+function appWarnClear(key) {
+    if (appWarnings.delete(key)) renderAppWarnings();
+}
+function renderAppWarnings() {
+    const status = document.getElementById('status');
+    if (!status) { document.addEventListener('DOMContentLoaded', renderAppWarnings, { once: true }); return; }
+    let box = document.getElementById('app-warnings');
+    if (!box) {
+        box = document.createElement('div');
+        box.id = 'app-warnings';
+        box.className = 'status-notice error';
+        box.setAttribute('role', 'alert');
+        status.insertBefore(box, document.getElementById('reasons'));
+    }
+    box.replaceChildren(...[...appWarnings.values()].map((t) => { const p = document.createElement('p'); p.textContent = t; return p; }));
+    box.hidden = !appWarnings.size;
+}
+
+// ---------- storage (the page works without it, but says so) ----------
+function load(key, fallback) {
+    try { const v = localStorage.getItem(key); return v ? JSON.parse(v) : fallback; } catch (e) {
+        appWarn(`load-${key}`, `Saved data "${key}" could not be read (${errText(e)}); using defaults instead, so what you saved earlier was not loaded. If this browser blocks site storage (private mode, strict privacy settings), allow it for this site.`, e);
+        return fallback;
+    }
+}
+let saveWarned = false;
 function save(key, value) {
-    try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* private mode etc. */ }
+    try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) {
+        if (!saveWarned) {
+            saveWarned = true;
+            appWarn('save', `Settings can't be saved in this browser (${errText(e)}); changes will be lost when this page closes. Private mode or blocked site storage is the usual cause; allow storage for this site to keep them.`, e);
+        }
+    }
 }
 
 const settings = Object.assign(
@@ -340,12 +376,14 @@ async function nwsDirect() {
     const weatherP = (async () => {
         const meta = await fetchJSON(`${NWS}/points/${pt}`, { headers });
         const stations = await fetchJSON(meta.properties.observationStations, { headers });
+        const skipped = []; // nearer stations that failed, each with the reason
         for (const s of (stations.features || []).slice(0, 3)) {
+            const sid = s.properties.stationIdentifier;
             try {
-                const o = (await fetchJSON(`${NWS}/stations/${s.properties.stationIdentifier}/observations/latest`, { headers })).properties;
-                if (Date.now() - new Date(o.timestamp).getTime() > 3 * 3600e3) continue;
+                const o = (await fetchJSON(`${NWS}/stations/${sid}/observations/latest`, { headers })).properties;
+                if (Date.now() - new Date(o.timestamp).getTime() > 3 * 3600e3) { skipped.push(`${sid}: last reading is older than 3 hours`); continue; }
                 const dir = o.windDirection?.value, kmh = o.windSpeed?.value;
-                if (dir == null && kmh == null) continue;
+                if (dir == null && kmh == null) { skipped.push(`${sid}: reported no wind`); continue; }
                 const c = o.temperature?.value;
                 const rel = meta.properties.relativeLocation?.properties || {};
                 out.weather = {
@@ -357,11 +395,15 @@ async function nwsDirect() {
                     humidity: o.relativeHumidity?.value == null ? null : Math.round(o.relativeHumidity.value),
                     place: [rel.city, rel.state].filter(Boolean).join(', '),
                     distance_km: distanceKm(settings.lat, settings.lon, s.geometry.coordinates[1], s.geometry.coordinates[0]),
+                    fallback_note: skipped.length
+                        ? `Fallback weather station: the nearer station${skipped.length > 1 ? 's' : ''} failed (${skipped.join('; ')}), so wind is from ${sid}${s.properties.name ? ` (${s.properties.name})` : ''} instead.`
+                        : null,
                 };
+                if (skipped.length) console.error(`[Local Emergency Alerts] ${out.weather.fallback_note}`);
                 return;
-            } catch { /* try next station */ }
+            } catch (e) { skipped.push(`${sid}: ${errText(e)}`); }
         }
-        throw new Error('no recent observation');
+        throw new Error(`no recent observation from the nearest NWS stations (${skipped.join('; ') || 'NWS listed no stations for this point'})`);
     })().catch((e) => { out.errors.weather = String(e); });
 
     await Promise.all([alertsP, weatherP]);
@@ -443,8 +485,9 @@ async function fetchAqi() {
     try {
         const d = await fetchJSON(`https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${settings.lat}&longitude=${settings.lon}&current=us_aqi,pm2_5,ozone&timezone=auto`);
         aqiCache = { key, at: Date.now(), data: d.current };
-    } catch {
-        aqiCache = { key, at: Date.now(), data: null };
+    } catch (e) {
+        console.error('[Local Emergency Alerts] Air quality request to Open-Meteo failed', e);
+        aqiCache = { key, at: Date.now(), data: null, error: `Open-Meteo request failed (${errText(e)})` };
     }
     return aqiCache.data;
 }
@@ -487,7 +530,7 @@ function render(status) {
     lastStatus = status;
     drawMap(status);
     renderStatus(status);
-    renderConditions(status.weather);
+    renderConditions(status.weather, status.sources?.weather?.error);
     renderNws(status);
     renderCaer(status);
     renderFire(status);
@@ -605,7 +648,7 @@ function unavailable(source, s) {
             ' and turn on its notifications. This panel will fill in automatically if the public feed returns.');
     }
     return el('div', { class: 'unavailable' },
-        'This feed is unavailable right now. ',
+        `This feed is unavailable right now${src.error ? ` (${src.error})` : ''}. `,
         el('a', { href: SOURCE_LINKS[source], target: '_blank', rel: 'noopener', text: 'Open the source directly' }), '.');
 }
 
@@ -693,13 +736,19 @@ const KIND_LABEL = {
     hazmat: 'Hazmat', flooding: 'High water', fire: 'Fire', other: 'Police',
 };
 
+// " (police: <error>; traffic: <error>)" for the given failed sources, or ''.
+function feedErrors(s, keys) {
+    const errs = keys.filter((k) => s.sources?.[k]?.error).map((k) => `${k}: ${s.sources[k].error}`);
+    return errs.length ? ` (${errs.join('; ')})` : '';
+}
+
 function renderIncidents(s) {
     const list = $('incident-list');
     const policeOk = s.sources?.police?.ok;
     const trafficOk = s.sources?.traffic?.ok;
     if (!policeOk && !trafficOk) {
         list.replaceChildren(s.sources?.police?.pending ? el('p', { class: 'muted', text: 'Loading…' })
-            : el('div', { class: 'unavailable' }, 'Police and traffic feeds are unavailable right now. Open ',
+            : el('div', { class: 'unavailable' }, `Police and traffic feeds are unavailable right now${feedErrors(s, ['police', 'traffic'])}. Open `,
                 el('a', { href: SOURCE_LINKS.police, target: '_blank', rel: 'noopener', text: 'Houston Police' }), ' or ',
                 el('a', { href: SOURCE_LINKS.traffic, target: '_blank', rel: 'noopener', text: 'TranStar' }), ' directly.'));
         $('incident-count').textContent = '';
@@ -710,8 +759,8 @@ function renderIncidents(s) {
     $('incident-count').textContent = `${nPolice} police · ${shown.length - nPolice} road`
         + (settings.showAllIncidents ? ' region-wide' : ` within ${settings.radiusMi} mi`);
     const notes = [];
-    if (!policeOk) notes.push(el('p', { class: 'muted', text: 'Houston Police feed unavailable right now; showing road incidents only.' }));
-    if (!trafficOk) notes.push(el('p', { class: 'muted', text: 'TranStar feed unavailable right now; showing police calls only.' }));
+    if (!policeOk) notes.push(el('p', { class: 'error', text: `Houston Police feed unavailable right now${s.sources?.police?.error ? ` (${s.sources.police.error})` : ''}; showing road incidents only.` }));
+    if (!trafficOk) notes.push(el('p', { class: 'error', text: `TranStar feed unavailable right now${s.sources?.traffic?.error ? ` (${s.sources.traffic.error})` : ''}; showing police calls only.` }));
     if (!shown.length) {
         list.replaceChildren(...notes, el('p', { class: 'empty', text: `✓ No police calls or road incidents within ${settings.radiusMi} mi` }));
         return;
@@ -746,7 +795,7 @@ function renderReports(s) {
     const reports = s.community || [];
     if (src?.pending) { list.replaceChildren(el('p', { class: 'muted', text: 'Loading…' })); $('report-count').textContent = ''; return; }
     if (!src?.ok) {
-        list.replaceChildren(el('div', { class: 'unavailable' }, 'Not set up. Install the Alert Relay app (see DEPLOYMENT.md) and list CrimeRadar in its settings.'));
+        list.replaceChildren(el('div', { class: 'unavailable' }, `Not set up${src?.error ? ` (${src.error})` : ''}. Install the Alert Relay app (see DEPLOYMENT.md) and list CrimeRadar in its settings.`));
         $('report-count').textContent = '';
         return;
     }
@@ -774,7 +823,7 @@ function renderReports(s) {
 
 const AQI_BANDS = [[50, 'Good'], [100, 'Moderate'], [150, 'Unhealthy for sensitive groups'], [200, 'Unhealthy'], [300, 'Very unhealthy'], [Infinity, 'Hazardous']];
 
-async function renderConditions(w) {
+async function renderConditions(w, weatherError) {
     const box = $('conditions');
     const metric = (label, value, sub) => el('div', { class: 'metric' }, el('div', { class: 'label', text: label }), el('div', { class: 'value', text: value }), sub ? el('div', { class: 'sub', text: sub }) : null);
     const parts = [];
@@ -784,11 +833,16 @@ async function renderConditions(w) {
             [toward ? `blowing toward the ${toward}` : null, w.gust_mph ? `gusts ${w.gust_mph} mph` : null].filter(Boolean).join(' · ')));
         parts.push(metric('Temperature', w.temp_f != null ? `${w.temp_f}°F` : '—', w.description || null));
         parts.push(metric('Humidity', w.humidity != null ? `${w.humidity}%` : '—'));
+        if (w.fallback_note) parts.push(el('p', { class: 'error', text: w.fallback_note }));
+    } else if (weatherError) {
+        parts.push(el('p', { class: 'error', text: `Wind & weather unavailable: ${weatherError}.` }));
     }
     const aqi = await fetchAqi();
     if (aqi && aqi.us_aqi != null) {
         const band = AQI_BANDS.find(([max]) => aqi.us_aqi <= max)[1];
         parts.push(metric('Air quality (est.)', `AQI ${Math.round(aqi.us_aqi)}`, band));
+    } else {
+        parts.push(el('p', { class: 'error', text: `Air quality unavailable: ${aqiCache.error || 'Open-Meteo returned no AQI value for this location'}.` }));
     }
     if (!parts.length) { box.replaceChildren(el('p', { class: 'muted', text: 'Weather data unavailable.' })); return; }
     const src = w
@@ -825,7 +879,9 @@ function handleNotifications(status) {
                     requireInteraction: r.level === 'action',
                 });
                 n.onclick = () => { window.focus(); n.close(); };
-            } catch { /* some mobile browsers only allow notifications from a service worker */ }
+            } catch (e) {
+                appWarn('notify', `Browser notification could not be shown (${errText(e)}). Alerts still appear on this page. Some mobile browsers only allow notifications from a service worker, which this page does not have; keep this page open to see alerts.`, e);
+            }
         }
     }
 }
@@ -845,7 +901,10 @@ function playAlarm(level) {
             o.start(t);
             o.stop(t + 0.4);
         }
-    } catch { /* audio not available */ }
+        appWarnClear('audio');
+    } catch (e) {
+        appWarn('audio', `Alarm sound could not play (${errText(e)}). Alerts still appear on this page. Turn the "Alarm sound" switch off and on to unlock audio, and check that this browser allows sound for this site.`, e);
+    }
 }
 
 // ---------- location dialog ----------
@@ -866,21 +925,37 @@ async function searchLocation() {
     if (q.length < 3) return;
     out.replaceChildren(el('li', { class: 'muted', text: 'Searching…' }));
     let results = [];
+    let primaryWhy = null; // set when the data server's search failed or found nothing
     try {
-        if (!API_BASE) throw new Error('no data server');
+        if (!API_BASE) throw new Error('no data server configured; set apiBase in config.js');
         results = (await fetchJSON(`${API_BASE}/geocode?q=${encodeURIComponent(q)}`, { timeout: 25000 })).results || [];
-    } catch { /* fall through to OpenStreetMap */ }
+        if (!results.length) primaryWhy = 'found no match';
+    } catch (e) {
+        primaryWhy = `failed (${errText(e)})`;
+        console.error('[Local Emergency Alerts] Address search on the data server failed', e);
+    }
     if (!results.length) {
         try {
             const rows = await fetchJSON(`https://nominatim.openstreetmap.org/search?format=jsonv2&limit=5&countrycodes=us&q=${encodeURIComponent(q)}`);
             results = rows.map((r) => ({ lat: parseFloat(r.lat), lon: parseFloat(r.lon), label: r.display_name }));
-        } catch { /* nothing */ }
+        } catch (e) {
+            console.error('[Local Emergency Alerts] Fallback address search on OpenStreetMap failed', e);
+            out.replaceChildren();
+            err.textContent = `Address search failed. The data server's search ${primaryWhy}, and the fallback OpenStreetMap search failed too (${errText(e)}). Check your connection and try again, or use your current location.`;
+            err.hidden = false;
+            return;
+        }
     }
     if (!results.length) {
         out.replaceChildren();
-        err.textContent = 'No match found. Try a full street address with city and state.';
+        err.textContent = `No match found (the data server's search ${primaryWhy}, and the OpenStreetMap fallback found nothing either). Try a full street address with city and state.`;
         err.hidden = false;
         return;
+    }
+    if (primaryWhy) {
+        err.textContent = `Fallback: the data server's address search ${primaryWhy}, so these results are from OpenStreetMap instead.`;
+        err.hidden = false;
+        console.error(`[Local Emergency Alerts] ${err.textContent}`);
     }
     out.replaceChildren(...results.map((r) => el('li', {}, el('button', {
         type: 'button', text: r.label,

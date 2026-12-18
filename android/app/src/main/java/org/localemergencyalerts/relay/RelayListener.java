@@ -4,6 +4,7 @@ import android.app.Notification;
 import android.content.Context;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
+import android.util.Log;
 import android.os.Bundle;
 import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
@@ -104,6 +105,8 @@ public class RelayListener extends NotificationListenerService {
             ApplicationInfo info = pm.getApplicationInfo(pkg, 0);
             return String.valueOf(pm.getApplicationLabel(info));
         } catch (PackageManager.NameNotFoundException e) {
+            // Fall back to the package name, and say so: matching by app name won't work for this app.
+            Log.w("AlertRelay", "Can't read the app name of " + pkg + " (" + e + "); matching it by package name only. Add its package name to the app list if it should be forwarded.");
             return pkg;
         }
     }

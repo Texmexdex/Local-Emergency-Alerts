@@ -57,8 +57,10 @@ export async function geocode(address, { persist = false } = {}) {
     let result;
     try {
         result = await censusOneline(q);
-    } catch {
-        return null; // transient failure: retry on a later refresh
+    } catch (err) {
+        // Not cached, so a later refresh retries; the item shows as "not mapped" meanwhile.
+        console.error(`Census geocoder failed for "${q}" (${err?.message || err}); this address stays unmapped until a later refresh succeeds.`);
+        return null;
     }
     cache.set(key, result);
     if (persist && persisted) {
@@ -146,7 +148,8 @@ export async function geocodeStreets(streets, { city, state, timeout = 30000 }) 
     let parsed;
     try {
         parsed = parseBatchResponse(await postText(BATCH_URL, { body: form, timeout }));
-    } catch {
+    } catch (err) {
+        console.error(`Census batch geocoder failed for ${todo.length} ${city} addresses (${err?.message || err}); they stay unmapped until a later refresh succeeds.`);
         for (const s of todo) out.set(s, null);
         return out;
     }
@@ -178,7 +181,9 @@ export function loadPersisted(kv) {
                 map.set(k, v);
                 if (!cache.has(k)) cache.set(k, v);
             }
-        } catch { /* KV unavailable: carry on with network lookups */ }
+        } catch (err) {
+            console.error(`Could not read saved facility locations from KV "${KV_KEY}" (${err?.message || err}); looking every facility up over the network instead. Check the STATE KV binding in wrangler.toml.`);
+        }
         persisted = map;
     })();
     return loading;
@@ -190,8 +195,9 @@ export async function savePersisted(kv) {
     persistedDirty = false;
     try {
         await kv.put(KV_KEY, JSON.stringify(Object.fromEntries(persisted)));
-    } catch {
+    } catch (err) {
         persistedDirty = true;
+        console.error(`Could not save facility locations to KV "${KV_KEY}" (${err?.message || err}); will retry on the next request. Check the STATE KV binding in wrangler.toml.`);
     }
 }
 

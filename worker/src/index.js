@@ -64,21 +64,24 @@ async function status(params, env, ctx) {
 }
 
 async function nominatim(q) {
-    try {
-        const rows = await getJson(`https://nominatim.openstreetmap.org/search?${new URLSearchParams({ q, format: 'jsonv2', limit: '5', countrycodes: 'us' })}`);
-        return rows.map((r) => ({ lat: Number(r.lat), lon: Number(r.lon), label: r.display_name || q }));
-    } catch {
-        return [];
-    }
+    // Errors propagate (and are not cached) so the caller reports them instead of "no match".
+    const rows = await getJson(`https://nominatim.openstreetmap.org/search?${new URLSearchParams({ q, format: 'jsonv2', limit: '5', countrycodes: 'us' })}`);
+    return rows.map((r) => ({ lat: Number(r.lat), lon: Number(r.lon), label: r.display_name || q }));
 }
 
 async function geocodeRoute(params) {
     const q = (params.get('q') || '').trim().slice(0, 200);
     if (q.length < 3) return json({ error: 'q is required' }, 400);
     const hit = await geocode.geocode(q);
-    const results = hit
-        ? [{ lat: hit.lat, lon: hit.lon, label: hit.matched.replace(/\b\w+/g, (w) => w[0] + w.slice(1).toLowerCase()) }]
-        : await placeCache.getOrFetch(q.toLowerCase(), () => nominatim(q)); // place names Census can't match
+    let results;
+    try {
+        results = hit
+            ? [{ lat: hit.lat, lon: hit.lon, label: hit.matched.replace(/\b\w+/g, (w) => w[0] + w.slice(1).toLowerCase()) }]
+            : await placeCache.getOrFetch(q.toLowerCase(), () => nominatim(q)); // place names Census can't match
+    } catch (err) {
+        console.error(`OpenStreetMap place search failed for "${q}": ${err?.message || err}`);
+        return json({ query: q, results: [], error: `OpenStreetMap place search failed: ${err?.message || err}` }, 502);
+    }
     return json({ query: q, results });
 }
 
@@ -234,8 +237,8 @@ async function ingestRoute(request, env, url) {
             const text = await request.text();
             try { payload = JSON.parse(text); } catch { payload = { text }; }
         }
-    } catch {
-        return json({ error: 'could not read request body' }, 400);
+    } catch (err) {
+        return json({ error: `could not read request body: ${err?.message || err}` }, 400);
     }
     if (url.searchParams.get('heartbeat')) payload = { heartbeat: true };
     const result = await relay.ingest(env.STATE, payload, Date.now(), { enrich: community.enrich });
